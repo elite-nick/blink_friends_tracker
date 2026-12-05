@@ -11,6 +11,7 @@ from queue import Queue, Empty
 import requests
 import websocket
 import media_store
+import chat_history
 from flask import Response, jsonify, request
 
 API = "https://pin.apiblink.ru/api/messenger"
@@ -38,13 +39,22 @@ def wire(data):
     return data
 
 
-def archive(actor, chat, mid=None, media=(), *, copy=False, backfill=False, uploaded=False):
-    jobs = []
-    result = {}
+def initialize_archive():
+    chat_history.initialize(ARCHIVE)
     with closing(sqlite3.connect(ARCHIVE, timeout=15)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS media
             (actor TEXT, chat TEXT, message TEXT, attachment TEXT, data TEXT,
              PRIMARY KEY(actor,chat,message,attachment))""")
+        db.execute("""CREATE VIEW IF NOT EXISTS oneshot_media_links AS
+            SELECT actor,chat,message,attachment,
+                   json_extract(data,'$.original') AS original_url,
+                   json_extract(data,'$.preview') AS preview_url FROM media""")
+
+
+def archive(actor, chat, mid=None, media=(), *, copy=False, backfill=False, uploaded=False):
+    jobs = []
+    result = {}
+    with closing(sqlite3.connect(ARCHIVE, timeout=15)) as db, db:
         if mid is not None:
             db.execute("BEGIN IMMEDIATE")
         for item in media:
@@ -82,6 +92,7 @@ def archive(actor, chat, mid=None, media=(), *, copy=False, backfill=False, uplo
 def keep_event(actor, chat, event):
     if str(event.get("chat_id")) != str(chat):
         return
+    chat_history.record_event(ARCHIVE, actor, chat, event)
     a = event.get("action_data") or {}
     if event.get("action_type") in ("oneshot_media_viewed", "new_oneshot_media_message"):
         archive(actor, chat, a["message_id"], a.get("medias") or a.get("media") or [], copy=event["action_type"] == "oneshot_media_viewed")
@@ -132,6 +143,7 @@ class Connection:
 
 
 def register_chat(app, api, open_socket):
+    initialize_archive()
     streams = {}
     from flask import Blueprint
     bp = Blueprint("chat", __name__)
@@ -163,7 +175,7 @@ def register_chat(app, api, open_socket):
                         break
                     frame = json.loads(raw)
                     data = frame.get("data") or {}
-                    if frame.get("event") == "messenger_event" and isinstance(data,dict) and data.get("chat_id") == chat:
+                    if frame.get("event") == "messenger_event" and isinstance(data,dict) and str(data.get("chat_id")) == str(chat):
                         conn.receive(data)
                         yield "data: " + json.dumps(wire(data)) + "\n\n"
                     else:
@@ -186,8 +198,10 @@ def register_chat(app, api, open_socket):
         r = api("GET", f"{API}/v2/{chat}/history", params=params, timeout=20)
         r.raise_for_status()
         data = r.json()
-        items = data.get("items") or []
+        items = data.get("items") or data.get("messages") or []
         if actor:
+            data["items"] = chat_history.page(ARCHIVE, actor, chat, items,
+                                              request.args.get("before"), request.args.get("after"))
             for m in items:
                 if m.get("oneshot_media"):
                     archive(actor,chat,m["id"],m["oneshot_media"].get("media") or [],copy=bool(m["oneshot_media"].get("viewed")))

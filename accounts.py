@@ -3,13 +3,15 @@ import sqlite3
 import threading
 from contextlib import closing
 
+from qr_login import receive_credentials
+
 import requests
 from flask import abort, g, jsonify, request
 from urllib.parse import urlsplit
 
 DATABASE = os.path.join(os.path.dirname(__file__), "accounts.sqlite3")
 BASE = "https://pin.apiblink.ru/api"
-PUBLIC = "id, username, avatar, active"
+PUBLIC = "id, username, avatar, active, CASE WHEN provider = '' THEN 'WEB' ELSE 'Mobile' END AS token_type"
 
 
 def connect():
@@ -27,6 +29,44 @@ def initialize():
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON accounts(active) WHERE active=1")
 
 
+WEB_HEADERS = {"x-user-agent": "web_client (client 0.2.52)"}
+
+
+def is_web(account):
+    # Provider credentials always have a nonempty provider identifier.
+    return account["provider"] == ""
+
+
+def session_headers(account):
+    headers = {"authorization": account["session"]}
+    if is_web(account):
+        headers.update(WEB_HEADERS)
+    return headers
+
+
+def bearer_session(token):
+    parts = token.split()
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        token = parts[1]
+    if (not token or token.lower() == "bearer" or not token.isascii()
+            or not token.isprintable() or any(char.isspace() for char in token)):
+        raise ValueError("Invalid web access token")
+    return "Bearer " + token
+
+
+def web_credentials(token):
+    session = bearer_session(token)
+    response = requests.get(BASE + "/account/0",
+                            headers={**WEB_HEADERS, "authorization": session},
+                            timeout=(8, 20), allow_redirects=False)
+    response.raise_for_status()
+    payload = response.json()
+    profile = payload.get("account") if isinstance(payload, dict) else None
+    if not isinstance(profile, dict) or not str(profile.get("id", "")).isdigit():
+        raise ValueError("Invalid account response")
+    return session, profile
+
+
 def login(provider, token):
     r = requests.post(BASE+"/login/token/v2", json={"provider_identifier":provider,"token":token},
                       headers={"User-Agent":"okhttp/5.3.2"}, timeout=(8,20))
@@ -37,6 +77,7 @@ def login(provider, token):
     return session
 
 
+_qr_lock = threading.Lock()
 _refresh_locks = {}
 _refresh_guard = threading.Lock()
 
@@ -54,16 +95,32 @@ def refresh_session(account=None):
         if current["session"] and current["session"] != account["session"]:
             account.update(dict(current))
             return True
+        if is_web(current) and not current["token"]:
+            return False
         try:
-            session = login(current["provider"], current["token"])
+            token = current["token"]
+            if is_web(current):
+                response = requests.post(BASE + "/login/webapp/token/refresh",
+                                         headers=WEB_HEADERS, json={"refresh_token": token},
+                                         timeout=(8, 20), allow_redirects=False)
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or not isinstance(data.get("token"), str):
+                    return False
+                session = bearer_session(data["token"])
+                token = data.get("refresh_token", token)
+                if not isinstance(token, str) or not token.strip():
+                    return False
+            else:
+                session = login(current["provider"], token)
         except (requests.RequestException, ValueError):
             return False
         with closing(connect()) as db, db:
-            changed = db.execute("UPDATE accounts SET session=? WHERE id=? AND token=? AND provider=? AND session=?",
-                                 (session,account["id"],current["token"],current["provider"],current["session"]))
+            changed = db.execute("UPDATE accounts SET session=?,token=? WHERE id=? AND token=? AND provider=? AND session=?",
+                                 (session,token,account["id"],current["token"],current["provider"],current["session"]))
             if not changed.rowcount:
                 return False
-        account["session"] = session
+        account.update(session=session, token=token)
         return True
 
 
@@ -102,17 +159,36 @@ def bind(app, disconnect):
     def add_account():
         data = request.get_json() or {}
         provider,token = (str(data.get(k) or "").strip() for k in ("provider_identifier","token"))
-        if not provider or not token:
+        mode = data.get("auth_mode", "provider")
+        if mode not in ("web", "provider", "qr"):
+            return jsonify(error="Unknown login method."), 400
+        if mode != "qr" and (not token or (mode == "provider" and not provider)):
             return jsonify(error="Both credentials are required."),400
         try:
-            session = login(provider,token)
-            res = requests.post(BASE+"/map/markers",headers={"Authorization":session},timeout=(8,25))
-            profile = (res.json().get("my_marker") or {}).get("account") or {} if res.ok else {}
-            if not profile.get("id"):
-                res = requests.get(BASE+"/account/profile",headers={"Authorization":session},timeout=(8,20))
-                res.raise_for_status()
-                data = res.json()
-                profile = data.get("account") or data
+            if mode == "qr":
+                if not _qr_lock.acquire(blocking=False):
+                    return jsonify(error="QR sign-in is already open."), 409
+                try:
+                    try:
+                        access, refresh = receive_credentials()
+                    except ValueError as exc:
+                        return jsonify(error=str(exc)), 422
+                    session, profile = web_credentials(access)
+                    provider, token = "", refresh
+                finally:
+                    _qr_lock.release()
+            elif mode == "web":
+                session, profile = web_credentials(token)
+                provider = token = ""
+            else:
+                session = login(provider,token)
+                res = requests.post(BASE+"/map/markers",headers={"Authorization":session},timeout=(8,25))
+                profile = (res.json().get("my_marker") or {}).get("account") or {} if res.ok else {}
+                if not profile.get("id"):
+                    res = requests.get(BASE+"/account/profile",headers={"Authorization":session},timeout=(8,20))
+                    res.raise_for_status()
+                    data = res.json()
+                    profile = data.get("account") or data
             if not profile.get("id"):
                 return jsonify(error="Could not identify the owner of these credentials."),422
         except (requests.RequestException,ValueError):

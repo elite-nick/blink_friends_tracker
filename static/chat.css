@@ -85,3 +85,12 @@ dialog.chat-dialog {position:fixed;inset:0;margin:auto;width:min(500px,calc(100v
 .chat-load-error {padding:12px;color:var(--muted,#aaa);font-size:13px}
 @keyframes chat-loading-spin {to {transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce) {.chat-loading-spinner {animation:none}}
+
+#account-form .token-types {display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:0;border:0;margin:0}
+.token-types legend {font-size:12px;margin-bottom:5px;color:var(--muted)}
+#account-form .token-types label {position:relative;cursor:pointer}
+#account-form .token-types input {position:absolute;width:1px;height:1px;padding:0;opacity:0}
+.token-types span {text-align:center;padding:7px;border:1px solid var(--stroke);border-radius:8px}
+.token-types input:checked + span {background:var(--primary);color:#152019}
+.token-types input:focus-visible + span {outline:2px solid currentColor;outline-offset:2px}
+#qr-sign-in[hidden] {display:none}

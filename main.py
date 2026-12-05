@@ -1,5 +1,8 @@
 from flask import Flask, jsonify, render_template, request, Response, g
+from urllib.parse import urlencode
 import accounts
+import timeline
+import sqlite3
 from accounts import refresh_session
 import requests
 from datetime import datetime
@@ -87,7 +90,7 @@ def api_request(method, url, *, account=None, **kwargs):
         account = g.account
     if not account["session"]: refresh_session(account)
 
-    headers = {**BASE_HEADERS, **kwargs.pop("headers", {}), "authorization": account["session"]}
+    headers = {**BASE_HEADERS, **kwargs.pop("headers", {}), **accounts.session_headers(account)}
     r = requests.request(method, url, headers=headers, **kwargs)
 
     if r.status_code == 401:
@@ -95,7 +98,8 @@ def api_request(method, url, *, account=None, **kwargs):
         if refresh_session(account):
             for _, stream, *_ in (kwargs.get("files") or {}).values():
                 stream.seek(0)
-            headers["authorization"] = account["session"]
+            headers.pop("x-user-agent", None)
+            headers.update(accounts.session_headers(account))
             r = requests.request(method, url, headers=headers, **kwargs)
     return r
 
@@ -194,10 +198,10 @@ def marker_tail():
 online_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="map-online")
 
 
-@app.route("/markers")
+@app.route("/markers", methods=["GET", "POST"])
 def markers():
     online_result = online_workers.submit(api_request,"GET",ONLINE_URL,account=g.account.copy(),timeout=(5,10))
-    r = api_request("POST", API_URL, timeout=(8,25))
+    r = api_request("GET" if accounts.is_web(g.account) else "POST", API_URL, timeout=(8,25))
     status_code = r.status_code
     try:
         data = r.json()
@@ -238,11 +242,30 @@ def markers():
         if request.args.get("export") == "true" and status_code == 200:
             export_to_txt(data)
 
-    return safe_jsonify({
-        "status": status_code,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "data": data
-    })
+    captured = time.time_ns() // 1_000_000
+    result = {"status": status_code, "captured": captured, "data": data,
+              "updated_at": datetime.fromtimestamp(captured / 1000).strftime("%Y-%m-%d %H:%M:%S")}
+    if request.method == "POST" and status_code == 200 and (
+            isinstance(data.get("markers"), list) or data.get("my_marker")):
+        previous = (request.get_json(silent=True) or {}).get("positions", {})
+        states = {}
+        for marker in [data.get("my_marker"), *data.get("markers", [])]:
+            if not marker:
+                continue
+            uid = str(marker.get("account", {}).get("id"))
+            geo = marker.get("geo", {})
+            last = previous.get(uid) if isinstance(previous, dict) else None
+            same = isinstance(last, dict) and (geo.get("latitude"), geo.get("longitude")) == (last.get("lat"), last.get("lon"))
+            since = last.get("since") if same else captured
+            states[uid] = {"movement": "Same" if same else ("Moved" if last else "New"),
+                           "since": since if isinstance(since, (int, float)) else captured}
+        result["positions"] = states
+        try:
+            result["snapshot"] = timeline.save(g.account["id"], captured, safe_jsonify(result).get_data(as_text=True))
+        except sqlite3.Error:
+            app.logger.exception("Timeline write failed")
+            result["timeline_error"] = "Timeline snapshot could not be saved."
+    return safe_jsonify(result)
 
 @app.route("/friends/<user_id>")
 def get_friends(user_id):
@@ -259,6 +282,8 @@ def send_sticker(user_id):
 
 @app.route("/refresh_session", methods=["POST"])
 def manual_refresh():
+    if accounts.is_web(g.account) and not g.account["token"]:
+        return jsonify(success=False, error="Add this account again with a fresh web access token."), 400
     ok = refresh_session()
     return jsonify({"success": ok})
 
@@ -356,7 +381,7 @@ def send_audio(chat_id):
     os.remove(temp_input)
 
     if not g.account["session"]: refresh_session()
-    headers = {"User-Agent": BASE_HEADERS["User-Agent"], "authorization": g.account["session"]}
+    headers = {"User-Agent": BASE_HEADERS["User-Agent"], **accounts.session_headers(g.account)}
     
     upload_url = "https://pin.apiblink.ru/api/messenger/voice"
     with open(temp_output, 'rb') as f:
@@ -397,8 +422,13 @@ def open_chat_socket(actor_id):
         raise RuntimeError("Authentication failed")
     for attempt in range(2):
         try:
+            url = f"wss://pin.apiblink.ru/client/ws/{actor_id}"
+            if accounts.is_web(g.account):
+                query = urlencode({"token": g.account["session"].removeprefix("Bearer ")})
+                return websocket.create_connection(f"{url}?{query}",
+                                                   origin="https://web.blinkmap.com", timeout=40)
             return websocket.create_connection(
-                f"wss://pin.apiblink.ru/client/ws/{actor_id}",
+                url,
                 header={"Authorization": g.account["session"],
                         "User-Agent": BASE_HEADERS["User-Agent"]},
                 suppress_origin=True, timeout=40,
@@ -411,6 +441,7 @@ def open_chat_socket(actor_id):
 from chat import register_chat
 disconnect = register_chat(app, api_request, open_chat_socket)
 accounts.bind(app, disconnect)
+timeline.initialize(app)
 
 def send_orb_event(actor_id, chat_id, media_id):
 
@@ -490,7 +521,7 @@ def send_orb(chat_id):
                     upload_res = requests.post(
                         "https://pin.apiblink.ru/api/messenger/v2/orb/upload",
                         headers={"User-Agent": BASE_HEADERS["User-Agent"],
-                                 "authorization": g.account["session"]},
+                                 **accounts.session_headers(g.account)},
                         files={"file": (f"orb_{uuid.uuid4().hex}.mp4", stream, "video/*")},
                         timeout=(15, 180),
                     )

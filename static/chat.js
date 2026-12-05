@@ -131,8 +131,8 @@ async function fetchChatList() {
 }
 function selectChat(id, name, avatar, tab) {
     stopChat();
-    const actor = String(myCurrentLocation?.id || '');
-    if (!actor) { alert('Wait for your map marker to load, then reopen the chat.'); return; }
+    const actor = String(pageAccount || '');
+    if (!actor) { alert('Select an account before opening a chat.'); return; }
     const c = {id,actor,name,avatar,tab,messages:new Map(),rows:new Map(),pending:new Set(), seen:new Set(), queue:[], revealed:new Set(), opening:new Set(), ready:false};
     activeChat = c;
     currentOpenChatId = id;
@@ -296,7 +296,7 @@ async function syncChat(c,key) {
         for (const m of data.items || data.messages || []) {
             const old = c.messages.get(String(m.id));
             if (old?.oneshot_media && m.oneshot_media) m.oneshot_media.media = mergeMedia(old.oneshot_media.media,m.oneshot_media.media);
-            if (!old || (old.version || 0) <= m.version) c.messages.set(String(m.id),m);
+            if (!old || (old.version || 0) <= (m.version || 0)) c.messages.set(String(m.id),m);
         }
         for (const p of data.reactions_previews || []) {
             const m = c.messages.get(String(p.message_id));
@@ -363,6 +363,10 @@ function applyEvent(c,ev,paint=true) {
         return;
     }
     if (!m) return;
+    if (kind === 'message_deleted') {
+        m.local_copy = true;
+        m.locally_deleted = true;
+    }
     if (kind === 'oneshot_media_viewed' && m.oneshot_media) {
         m.oneshot_media.media = mergeMedia(m.oneshot_media.media,a.medias);
         m.oneshot_media.viewed = true;
@@ -383,7 +387,7 @@ function applyEvent(c,ev,paint=true) {
 }
 function receipts(c) {
     if (!c.ready || !c.key || document.hidden) return;
-    const incoming = [...c.messages.values()].filter(m => String(m.sender_id) !== c.actor);
+    const incoming = [...c.messages.values()].filter(m => !m.local_copy && String(m.sender_id) !== c.actor);
     const last = incoming.filter(m => !m.read).sort(order).at(-1);
     function submit(kind,m) {
         const key = kind+':'+m.id;
@@ -537,6 +541,7 @@ function render(c,m,batch=null) {
         }
     } else bubble.append(node('i','Unsupported message'));
     const footer = node('div',null,'message-meta');
+    if (m.local_copy) footer.append(node('small',m.locally_deleted ? 'Deleted · local copy' : 'Local copy'));
     for (const r of Array.isArray(m.reactions)?m.reactions:[]) {
         const src = mediaURL(r.reaction_info?.preview_url);
         const chip = node('span',null,'reaction-chip');
@@ -545,6 +550,7 @@ function render(c,m,batch=null) {
         chip.append(node('small','×'+r.count)); footer.append(chip);
     }
     const react = button(m.total_count > 0?String(m.total_count):'',() => picker(c,m.id));
+    react.disabled = Boolean(m.local_copy);
     react.prepend(chatIcon('M20 12a8 8 0 1 1-8-8 M8.5 10h.01 M14 10h.01 M8 14q4 5 8 0 M19 2v6 M16 5h6'));
     react.title = 'Add reaction'; react.className = 'react-side'; react.setAttribute('aria-label','Add reaction');
     footer.append(node('span',new Date(m.timestamp*1000).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})+(mine && m.read?' ✓✓':''),'msg-time'));

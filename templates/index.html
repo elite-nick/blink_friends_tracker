@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Blink Friends Tracker v0.6</title>
+    <title>Blink Friends Tracker v0.7</title>
     <link rel="icon" href="https://blinkmap.com/favicon-32x32.png">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 
@@ -149,8 +149,9 @@
             .geo-form div[style*="span 2"] { grid-column: span 1 !important; }
         }
     </style>
-    <link rel="stylesheet" href="/static/chat.css">
-    <script src="/static/map-settings.js"></script>
+    <link rel="stylesheet" href="/static/timeline.css">
+    <link rel="stylesheet" href="/static/chat.css?v=accounts3">
+    <script src="/static/map-settings.js?v=accounts3"></script>
 </head>
 
 <body>
@@ -158,13 +159,18 @@
     <div class="app">
         <div class="sidebar">
             <div class="logo" id="logo-title" style="cursor:pointer;user-select:none;">Blink Friends Tracker</div>
-            <div style="font-size:10px; color:gray;">by elite-nick v0.6</div>
+            <div style="font-size:10px; color:gray;">by elite-nick v0.7</div>
             <details id="account-picker"><summary>Choose an account ▾</summary>
                 <div id="account-list"></div>
                 <form id="account-form"><strong>Add an account</strong>
+                    <fieldset class="token-types"><legend>Token type</legend>
+                        <label><input type="radio" name="auth_mode" value="provider" checked><span>Mobile</span></label>
+                        <label><input type="radio" name="auth_mode" value="web"><span>WEB</span></label>
+                    </fieldset>
                     <label>Provider identifier<input type="password" name="provider" required autocomplete="off"></label>
-                    <label>Static token<input type="password" name="token" required autocomplete="off"></label>
+                    <label><span id="token-label">Static token</span><input type="password" name="token" required autocomplete="off"></label>
                     <button type="submit">Add account</button>
+                    <button id="qr-sign-in" type="button" hidden>Sign in with QR code</button>
                 </form><small id="account-status" role="status"></small>
             </details>
 
@@ -180,7 +186,6 @@
                 <div class="control-row" style="margin-bottom: 0;">
                     <span>Refresh Interval</span>
                     <select id="refresh-time">
-						<option value="15000">15 sec</option>
                         <option value="30000">30 sec</option>
                         <option value="60000">1 min</option>
                         <option value="300000">5 min</option>
@@ -219,6 +224,9 @@
                                 </label>
                             </div>
 
+                            <label class="control-row" for="record-timeline">Record timeline
+                                <input type="checkbox" id="record-timeline">
+                            </label>
                             <div><button type="button" id="save-start-view">Use current map view on startup</button>
                                 <small id="view-status" role="status"></small></div>
                             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;">
@@ -232,6 +240,7 @@
 
             <div class="btn-group">
                 <button class="main-btn" onclick="loadData()">🔄 Refresh Map</button>
+                <button id="timeline-toggle" aria-controls="timeline-panel" aria-expanded="false">View timeline</button>
                 <button class="main-btn" onclick="openFullChatsUI()" style="background: linear-gradient(180deg, #bfff00, #9ecc00); color: black;">💬 Chats</button>
             </div>
 
@@ -321,6 +330,16 @@
                     </table>
                 </div>
             </div>
+            <section id="timeline-panel" hidden aria-label="Timeline">
+                <div class="timeline-tools">
+                    <strong>Timeline</strong>
+                    <form id="timeline-jump"><input type="datetime-local" step="1" required aria-label="Snapshot date and time"><button>Go</button></form>
+                    <button id="timeline-delete" disabled>Delete snapshot</button>
+                    <button id="timeline-close">Back to live map</button>
+                </div>
+                <small id="timeline-status" role="status"></small>
+                <div id="timeline-scroll" tabindex="0" aria-label="Saved snapshots"><div id="timeline-track"></div></div>
+            </section>
         </div>
     </div>
 
@@ -348,6 +367,7 @@
                 refreshInterval: document.getElementById("refresh-time").value,
                 skipCenterMy: document.getElementById("skip-center-my").checked,
                 centerOnClick: document.getElementById("center-on-click").checked,
+                recordTimeline: document.getElementById("record-timeline").checked,
                 enableExport: document.getElementById("enable-export").checked,
                 sendReadReceipts,
                 detailsOpen: document.getElementById("extra-settings-details").open
@@ -379,6 +399,7 @@
                     if (settings.refreshInterval) document.getElementById("refresh-time").value = settings.refreshInterval;
                     if (settings.skipCenterMy !== undefined) document.getElementById("skip-center-my").checked = settings.skipCenterMy;
                     if (settings.centerOnClick !== undefined) document.getElementById("center-on-click").checked = settings.centerOnClick;
+                    document.getElementById("record-timeline").checked = settings.recordTimeline === true;
                     if (settings.enableExport !== undefined) document.getElementById("enable-export").checked = settings.enableExport;
                     sendReadReceipts = settings.sendReadReceipts !== false;
                     if (settings.detailsOpen) document.getElementById("extra-settings-details").open = true;
@@ -455,6 +476,7 @@
         document.getElementById("skip-center-my").onchange = saveSettings;
         document.getElementById("center-on-click").onchange = saveSettings;
         document.getElementById("enable-export").onchange = saveSettings;
+        document.getElementById("record-timeline").onchange = saveSettings;
         loadSettings();
         document.getElementById("extra-settings-details").addEventListener("toggle", saveSettings);
 
@@ -498,7 +520,11 @@
             document.getElementById("progress-text").innerText = "Update Complete";
         }
 
+        let latestMap = null;
+        let loadingMap = false;
         async function loadData() {
+            if (loadingMap) return;
+            loadingMap = true;
             const trigger = window.event && window.event.currentTarget ? window.event.currentTarget : null;
             if (trigger?.classList) trigger.classList.add('shimmer-active');
 
@@ -506,31 +532,17 @@
 
             startProgress();
             try {
-                const r = await appFetch(`/markers?export=${exportEnabled}`);
+                const record = document.getElementById('record-timeline').checked;
+                const options = record ? {method: 'POST', headers: {'Content-Type':'application/json'},
+                    body: JSON.stringify({positions: Object.fromEntries(lastPositions)})} : {};
+                const r = await appFetch(`/markers?export=${exportEnabled}`, options);
                 const resp = await r.json();
-
-                if (trigger?.classList) trigger.classList.remove('shimmer-active');
-                finishProgress();
 
                 if (!resp.data) throw new Error("No data in response");
 
-                if (currentAccCircle) {
-                    map.removeLayer(currentAccCircle);
-                    currentAccCircle = null;
-                }
-
-                markersLayer.clearLayers();
-                const tbody = document.getElementById("tbody");
-                tbody.innerHTML = "";
-
-                const statusDiv = document.getElementById("status");
-                statusDiv.innerHTML = resp.status === 200 ? "API status: <span style='color:var(--primary)'>200 (OK)</span>" : "API status: <span style='color:var(--danger)'>" + resp.status + "</span>";
-                document.getElementById("updated").innerText = "Last info: " + resp.updated_at;
-
+                if (resp.status !== 200) throw new Error('API status: ' + resp.status);
+                latestMap = resp;
                 const data = resp.data;
-                const markersList = data.markers || [];
-                document.getElementById("count").innerText = "Users: " + markersList.length;
-
                 if (data.my_marker) {
                     myCurrentLocation = {
                         id: String(data.my_marker.account.id),
@@ -539,22 +551,64 @@
                         acc: data.my_marker.geo.accuracy || 1,
                         charge: data.my_marker.geo.charge || 80
                     };
-                    addUserRow(data.my_marker, true);
-                    keepStartupView=false;
                 }
-
-                markersList.forEach(u => addUserRow(u, false));
-
-
-                setTimeout(() => map.invalidateSize(), 500);
-
-                scheduleNextRefresh();
+                updatePositions(resp);
+                timelineView.onRefresh(resp);
+                if (resp.timeline_error) document.getElementById("status").textContent = resp.timeline_error;
             } catch (e) {
                 console.error("LoadData Error:", e);
+                document.getElementById("status").textContent = e.message;
+            } finally {
                 if (trigger?.classList) trigger.classList.remove('shimmer-active');
                 finishProgress();
-                document.getElementById("status").innerHTML = "<span style='color:var(--danger)'>Query Error</span>";
+                loadingMap = false;
+                scheduleNextRefresh();
             }
+        }
+
+        function updatePositions(resp) {
+            const positions = resp.positions || {};
+            const data = resp.data;
+            for (const user of [data.my_marker, ...(data.markers || [])].filter(Boolean)) {
+                const id = String(user.account.id);
+                const {latitude: lat, longitude: lon} = user.geo;
+                const last = lastPositions.get(id);
+                const same = last && last.lat === lat && last.lon === lon;
+                const state = positions[id] || {movement: same ? 'Same' : last ? 'Moved' : 'New',
+                                                since: same ? last.since : resp.captured};
+                positions[id] = state;
+                lastPositions.set(id, {lat, lon, since: state.since});
+            }
+            resp.positions = positions;
+        }
+
+        function renderMap(resp) {
+            if (currentAccCircle) {
+                map.removeLayer(currentAccCircle);
+                currentAccCircle = null;
+            }
+
+            markersLayer.clearLayers();
+            const tbody = document.getElementById("tbody");
+            tbody.innerHTML = "";
+
+            const statusDiv = document.getElementById("status");
+            statusDiv.innerHTML = resp.status === 200 ? "API status: <span style='color:var(--primary)'>200 (OK)</span>" : "API status: <span style='color:var(--danger)'>" + resp.status + "</span>";
+            document.getElementById("updated").innerText = "Last info: " + resp.updated_at;
+
+            const data = resp.data;
+            const markersList = data.markers || [];
+            document.getElementById("count").innerText = "Users: " + markersList.length;
+
+            if (data.my_marker) {
+                addUserRow(data.my_marker, true, resp);
+                keepStartupView=false;
+            }
+
+            markersList.forEach(u => addUserRow(u, false, resp));
+
+
+            setTimeout(() => map.invalidateSize(), 500);
         }
 
         function avatarPlaceholder(name, id, cls, round = false) {
@@ -577,7 +631,7 @@
 
         const lastPositions = new Map();
 
-        function addUserRow(user, isMy) {
+        function addUserRow(user, isMy, resp) {
             const acc = user.account || {};
             const geo = user.geo || {};
             const cust = user.customization || {};
@@ -585,19 +639,9 @@
             const entryTime = geo.first_entry || "";
             const online = acc.online_now === true;
 
-            const previous = lastPositions.get(acc.id);
-            const moved = previous && (previous.lat !== lat || previous.lon !== lon);
-            const movement = previous ? (moved ? 'Moved' : 'Same') : 'New';
-            const since = previous && !moved ? previous.since : Date.now();
-            lastPositions.set(acc.id,{lat,lon,since});
-            let idleStr = formatDuration((Date.now()-since)/1000);
-            if (geo.first_entry) {
-                const entryDate = new Date(geo.first_entry.replace(" ", "T"));
-                if (!isNaN(entryDate.getTime())) {
-                    const diffSeconds = (Date.now() - entryDate.getTime()) / 1000;
-                    idleStr = formatDuration(Math.max(0, diffSeconds));
-                }
-            }
+            const {movement, since} = resp.positions[String(acc.id)];
+            const idleStart = Number(geo.first_entry_ts) * 1000 || since;
+            const idleStr = formatDuration(Math.max(0, (resp.captured - idleStart) / 1000));
 
             const icon = L.divIcon({
                 html: `<div class="avatar-marker ${online ? 'online' : ''}">${getAvatarHtml(acc, '', true)}</div>${isMy?'':movementBadge(geo)}`,
@@ -696,9 +740,10 @@
                     </div>
                 </td>
                 <td>
-                    <details><summary>Open</summary><pre style="font-size:10px; background:#000; padding:10px; border-radius:10px; max-height:150px; overflow:auto;">${JSON.stringify(user, null, 2)}</pre></details>
+                    <details><summary>Open</summary><pre style="font-size:10px; background:#000; padding:10px; border-radius:10px; max-height:150px; overflow:auto;"></pre></details>
                 </td>
             `;
+            tr.querySelector("pre").textContent = JSON.stringify(user, null, 2);
             tr.onclick = () => {
                 const shouldCenter = document.getElementById('center-on-click').checked;
 
@@ -826,7 +871,7 @@
         }
 
         function refreshSession() {
-            appFetch("/refresh_session", { method: "POST" }).then(r => r.json()).then(d => alert(d.success ? "✅ Session Refresh OK" : "❌ Failed"));
+            appFetch("/refresh_session", { method: "POST" }).then(r => r.json()).then(d => alert(d.success ? "✅ Session Refresh OK" : (d.error || "❌ Failed")));
         }
 
         function showModal(html, customMaxWidth = '600px', resetPadding = false) {
@@ -1396,7 +1441,8 @@
 
         window.addEventListener('DOMContentLoaded',()=>{setupAccounts(); if(pageAccount) loadData();});
 </script>
-    <script src="/static/chat.js"></script>
+    <script src="/static/chat.js?v=accounts3"></script>
+<script src="/static/timeline.js?v=accounts3"></script>
 </body>
 
 </html>

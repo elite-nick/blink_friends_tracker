@@ -1,0 +1,16 @@
+.main {min-width:0}
+#timeline-panel {min-width:0; padding:12px 16px; border:1px solid var(--stroke); border-radius:var(--radius); background:var(--surface)}
+.timeline-tools, #timeline-jump {display:flex; align-items:center; flex-wrap:wrap; gap:8px}
+.timeline-tools strong {margin-right:auto; color:var(--primary)}
+.timeline-tools button, .timeline-tools input {padding:7px 10px; font:inherit; font-size:12px}
+.timeline-tools input {color-scheme:dark; background:var(--surface2); color:var(--text); border:1px solid var(--stroke); border-radius:8px}
+#timeline-status {display:block; margin:8px 0; color:var(--muted)}
+#timeline-scroll {overflow-x:auto; overscroll-behavior-x:contain}
+#timeline-track {position:relative; height:88px; background:linear-gradient(var(--muted),var(--muted)) 0 69px/100% 1px no-repeat}
+.timeline-point {position:absolute; top:0; width:120px; text-align:center}
+.timeline-point button {display:block; width:112px; margin:auto; border-radius:28px; padding:5px; font-variant-numeric:tabular-nums}
+.timeline-point time {display:block; font-size:15px}
+.timeline-point small {font-weight:400}
+.timeline-point button[aria-pressed=true] {background:var(--primary); color:#08120b}
+.timeline-point label {display:block; width:30px; padding:12px 0 3px; margin:auto; cursor:pointer; background:linear-gradient(var(--muted),var(--muted)) center top/1px 16px no-repeat}
+#timeline-panel input[type=checkbox], #record-timeline {accent-color:var(--primary)}

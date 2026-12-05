@@ -44,7 +44,7 @@ async function setupAccounts() {
     const status=document.getElementById('account-status');
     function identify(user) {
         const image=chatAvatar(user.username,user.id,user.avatar,'account-avatar');
-        return [image,document.createTextNode(user.username)];
+        return [image,document.createTextNode(user.username + " (" + user.token_type + ")")];
     }
     async function reloadAccounts() {
         const users=await jsonRequest('/accounts');
@@ -69,16 +69,49 @@ async function setupAccounts() {
         }
         if (!active) menu.open=true;
     }
-    form.onsubmit=async e=>{
-        e.preventDefault();
-        const submit=form.querySelector('button');
-        submit.disabled=true; status.textContent='Verifying account…';
+    function updateLoginMode() {
+        const mode = form.elements.auth_mode.value;
+        const web = mode === 'web';
+        document.getElementById('qr-sign-in').hidden = !web;
+        const provider = form.elements.provider;
+        provider.disabled = web;
+        provider.required = !web;
+        provider.parentElement.style.display = web ? 'none' : '';
+        document.getElementById('token-label').textContent = web ? 'Web access token' : 'Static token';
+    }
+    form.addEventListener('change', event => {
+        if (event.target.name !== 'auth_mode') return;
+        form.elements.token.value = '';
+        updateLoginMode();
+    });
+    updateLoginMode();
+    const qrButton = document.getElementById('qr-sign-in');
+    const submit = form.querySelector('button[type="submit"]');
+    async function addAccount(credentials) {
+        if (submit.disabled) return;
+        submit.disabled = qrButton.disabled = true;
+        status.textContent = credentials.auth_mode === 'qr'
+            ? 'Scan the QR code in the Blink window and confirm on your phone.'
+            : 'Verifying account…';
         try {
-            await jsonRequest('/accounts',{method:'POST',headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({provider_identifier:form.elements.provider.value.trim(),token:form.elements.token.value.trim()})});
-            form.reset(); await reloadAccounts(); status.textContent='Account saved. Select it above to switch.';
-        } catch(err) {status.textContent=err.message;}
-        finally {submit.disabled=false;}
+            await jsonRequest('/accounts', {method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify(credentials)});
+            form.reset();
+            updateLoginMode();
+            await reloadAccounts();
+            status.textContent = 'Account saved. Select it above to switch.';
+        } catch (err) {
+            status.textContent = err.message;
+        } finally {
+            submit.disabled = qrButton.disabled = false;
+        }
+    }
+    qrButton.onclick = () => addAccount({auth_mode:'qr'});
+    form.onsubmit = e => {
+        e.preventDefault();
+        return addAccount({auth_mode:form.elements.auth_mode.value,
+            provider_identifier:form.elements.provider.disabled ? undefined : form.elements.provider.value.trim(),
+            token:form.elements.token.value.trim()});
     };
     window.addEventListener('storage',e=>{if(e.key==='blinkAccountChange') location.reload();});
     try {await reloadAccounts();} catch(e){status.textContent=e.message;}
